@@ -1012,11 +1012,8 @@ const ConversationTimeline = memo(function ConversationTimeline({
   const onAppFullscreenChange = (rowId: string, fullscreen: boolean) => {
     setFullscreenAppRowId((current) => (fullscreen ? rowId : current === rowId ? null : current));
   };
-  const selectedRowIds = useSelectedTimelineRowIds(timelineViewportElement);
-  const alwaysRenderIndices = [
-    ...(restoringAlwaysRender?.indices ?? []),
-    ...timelineRowSpanIndices(rows, selectedRowIds),
-  ];
+  const selectedIndices = useSelectedTimelineRowIndices(timelineViewportElement, rows);
+  const alwaysRenderIndices = [...(restoringAlwaysRender?.indices ?? []), ...selectedIndices];
   // Screen readers can only reach headings in the DOM. Keeping the first and
   // last messages mounted lets heading navigation wrap to either end.
   const firstMessageRow = rows.find(isMessageRow);
@@ -2110,16 +2107,22 @@ function isMessageRow(row: MessagesTimelineRow) {
   return row.kind === "message" && row.message.role !== "system";
 }
 
+const MAX_EAGER_SELECTION_ROWS = 200;
+
 // LegendList recycles a row's container once it leaves the draw buffer, which
-// moves a native selection's ends onto other rows. Pin the selected rows.
-function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
+// moves a native selection's ends onto other rows. Pin at least the two ends.
+function useSelectedTimelineRowIndices(
+  viewport: HTMLElement | null,
+  rows: ReadonlyArray<MessagesTimelineRow>,
+) {
+  const [copying, setCopying] = useState(false);
   const [rowIds, setRowIds] = useState<ReadonlyArray<string>>([]);
   // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- subscribes to document selectionchange to track which timeline rows a native selection covers
   useEffect(() => {
     if (!viewport) return;
     // A thread pop-out shows the timeline in another window than the one running this code.
     const viewportDocument = viewport.ownerDocument;
-    const update = () => {
+    const selectedRows = () => {
       const selection = viewportDocument.getSelection();
       const range =
         selection && !selection.isCollapsed && selection.rangeCount > 0
@@ -2132,29 +2135,48 @@ function useSelectedTimelineRowIds(viewport: HTMLElement | null) {
           if (rowId && range.intersectsNode(row)) next.push(rowId);
         }
       }
+      return next;
+    };
+    const update = () => {
+      const next = selectedRows();
+      setCopying(false);
       setRowIds((current) =>
         current.length === next.length && current.every((id, i) => id === next[i]) ? current : next,
       );
     };
+    // Capture before Markdown's copy handler and the browser read the selection. Copy can
+    // precede selectionchange, so use the live range and release the extra rows next frame.
+    const view = viewportDocument.defaultView;
+    let release: number | undefined;
+    const onCopy = () => {
+      const next = selectedRows();
+      if (!view || next.length < 2) return;
+      flushSync(() => {
+        setRowIds(next);
+        setCopying(true);
+      });
+      if (release !== undefined) view.cancelAnimationFrame(release);
+      release = view.requestAnimationFrame(() => setCopying(false));
+    };
     viewportDocument.addEventListener("selectionchange", update);
+    viewportDocument.addEventListener("copy", onCopy, true);
     return () => {
       viewportDocument.removeEventListener("selectionchange", update);
+      viewportDocument.removeEventListener("copy", onCopy, true);
+      if (release !== undefined) view?.cancelAnimationFrame(release);
+      setCopying(false);
       setRowIds([]);
     };
   }, [viewport]);
-  return rowIds;
-}
 
-// Rows between the selected ones are covered too, even if not mounted right now.
-function timelineRowSpanIndices(
-  rows: ReadonlyArray<MessagesTimelineRow>,
-  rowIds: ReadonlyArray<string>,
-): number[] {
   if (rowIds.length === 0) return [];
   const selected = new Set(rowIds);
   const first = rows.findIndex((row) => selected.has(row.id));
   const last = rows.findLastIndex((row) => selected.has(row.id));
   if (first < 0) return [];
+  // Keep ordinary Shift-click ranges complete. The first and last messages are always
+  // mounted for screen readers, so Select All can otherwise mount an entire long thread.
+  if (!copying && last - first + 1 > MAX_EAGER_SELECTION_ROWS) return [first, last];
   return Array.from({ length: last - first + 1 }, (_, i) => first + i);
 }
 

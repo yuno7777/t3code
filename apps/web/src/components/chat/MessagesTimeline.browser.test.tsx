@@ -1770,6 +1770,56 @@ describe("MessagesTimeline citations", () => {
     await expect.element(screen.getByRole("button", { name: "Scroll to end" })).toBeVisible();
   });
 
+  it("keeps long selections virtualized between copies without dropping text", async () => {
+    setup();
+    const props = baseProps();
+    const replies = Array.from({ length: 550 }, (_, index) => `Marker ${index} reply`);
+    await using screen = await renderTimeline(
+      replies.map((text, index) => message(text, { role: "assistant" }, `copy-${index}`)),
+      props,
+    );
+    const reply = (index: number) =>
+      screen.container.querySelector<HTMLElement>(`[data-timeline-row-id="entry-copy-${index}"] p`);
+    await vi.waitFor(() => expect(reply(548)).not.toBeNull());
+    await userEvent.click(reply(548)!);
+    const selection = getSelection()!;
+    const start = reply(548)!.firstChild!;
+    selection.setBaseAndExtent(start, 10, start, 4);
+    await act(() => {
+      void props.listRef.current!.scrollToIndex({ index: 310, animated: false });
+    });
+    await vi.waitFor(() => expect(reply(310)).not.toBeNull());
+    const end = reply(310)!.firstChild!;
+    await act(async () => {
+      selection.setBaseAndExtent(start, "Marker 548".length, end, "Marker ".length);
+      document.dispatchEvent(new Event("selectionchange"));
+    });
+    expect(reply(425)).toBeNull();
+
+    let copied: string | undefined;
+    const read = (event: ClipboardEvent) => {
+      copied = event.clipboardData?.getData("text/plain");
+    };
+    window.addEventListener("copy", read);
+    using _listener = { [Symbol.dispose]: () => window.removeEventListener("copy", read) };
+    const expected = replies.slice(310, 549).join("\n\n").slice("Marker ".length, -" reply".length);
+    document.execCommand("copy");
+    expect(copied).toBe(expected);
+
+    // Scrolling gives LegendList a chance to reuse containers from inside the selection.
+    const viewport = screen.container.querySelector<HTMLElement>(".messages-timeline-scroll")!;
+    await userEvent.wheel(viewport, { delta: { y: -100_000 } });
+    await vi.waitFor(() => {
+      expect(viewport.scrollTop).toBe(0);
+      expect(replies.slice(311, 548).some((_, index) => !reply(311 + index))).toBe(true);
+    });
+    copied = undefined;
+    document.execCommand("copy");
+    expect(copied).toBe(expected);
+    expect(selection.anchorNode).toBe(start);
+    expect(selection.focusNode).toBe(end);
+  });
+
   it("keeps a selection's start when Shift-click extends it across unmounted rows", async () => {
     setup();
     const routeThreadKey = `environment-local:thread-extend-${Math.random().toString(36).slice(2)}`;
